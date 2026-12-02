@@ -1,74 +1,41 @@
-"""
-Physics Software - whiteboard + lecture recorder (Python 3, PyQt6)
-
-Tuned for a low-power laptop (Dell Vostro 15-3568, Core i3-6006U, HD 520,
-4-8 GB RAM, HDD):
-  * 1280x720 @ 24 fps, streamed straight into ffmpeg (no huge raw file)
-  * audio streamed to disk in chunks (no growing RAM list)
-  * undo snapshots stored PNG-compressed in RAM (a flat whiteboard image
-    compresses ~10-20x, so 10 undo steps cost a few MB instead of ~35 MB)
-  * only 3 worker threads (webcam, video writer, audio writer); ffmpeg
-    limited to 2 threads, below-normal priority; coarse Qt timers to cut
-    wake-ups; webcam at 640x480/15fps internally, shown at 200px
-  * unchanged frames are reused rather than re-rendered; the screen
-    repaints only the area that changed
-  * Intel Quick Sync (h264_qsv) used automatically if ffmpeg supports it
-
-License gate (see LICENSE section below):
-  * on startup, and every few hours while running, the app checks a small
-    JSON status file you host (e.g. a GitHub Gist raw URL)
-  * {"status": "active"}  -> works normally
-  * {"status": "locked", "message": "..."}  -> the board and the Start
-    Recording button are disabled and your message is shown; nothing he
-    already recorded is touched or deleted
-  * if there is no internet, the last known status is kept for a grace
-    period (default 3 days) before the app locks itself as a precaution
-
-pip install PyQt6 opencv-python numpy sounddevice imageio-ffmpeg
-(For Quick Sync, put a full ffmpeg build on PATH, e.g. from gyan.dev.)
-"""
 import os
 import sys
 import time
 import wave
-import queue
 import shutil
 import threading
 import subprocess
-import urllib.request
-import json
 from datetime import datetime
 
 import numpy as np
 import cv2
-from PyQt6.QtCore import (Qt, QTimer, QPointF, QRectF, QEvent, pyqtSignal,
-                          QSettings, QBuffer, QIODevice, QByteArray)
+from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, QEvent, pyqtSignal, QSettings
 from PyQt6.QtGui import (QImage, QPainter, QPen, QColor, QAction, QKeySequence,
-                         QPointingDevice, QPainterPath, QRadialGradient, QBrush,
-                         QFont, QFontMetrics)
+                         QPointingDevice, QPainterPath, QRadialGradient, QBrush)
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QToolBar,
                              QPushButton, QLabel, QSlider, QFileDialog,
                              QDialog, QFormLayout, QComboBox, QCheckBox,
-                             QDialogButtonBox, QVBoxLayout)
+                             QDialogButtonBox, QVBoxLayout, QMessageBox)
 
 try:
     import sounddevice as sd
 except Exception:
     sd = None
 
+try:
+    import fitz  # PyMuPDF
+    HAS_FITZ = True
+except ImportError:
+    HAS_FITZ = False
+
 # ----------------------------------------------------------------- settings
-CANVAS_W, CANVAS_H = 1280, 720        # video size (set 1920,1080 only on a faster PC)
-S = CANVAS_H / 1080.0
-FPS = 24
+CANVAS_W, CANVAS_H = 1920, 1080
+FPS = 30
 AUDIO_RATE = 44100
 OUT_DIR = os.path.join(os.path.expanduser("~"), "Videos", "PhysicsBoard")
-MAX_UNDO = 12                          # cheap now: snapshots are PNG-compressed
-VIDEO_QUEUE = 6
-IO_BUFFER = 1 << 20
-CAM_RES = 200                           # smaller = less CPU (tune down further if needed)
-CAM_FPS = 15
-CAM_RETRY_S = 2.0
-CAM_SIZES = [int(200 * S), int(280 * S), int(380 * S)]
+MAX_UNDO = 15
+CAM_RES = 360
+CAM_SIZES = [200, 280, 380]
 CAM_CORNERS = ["bottom-right", "bottom-left", "top-right", "top-left"]
 COLORS = {
     "White": "#ffffff", "Yellow": "#ffe14d", "Cyan": "#4dd9ff",
@@ -80,26 +47,17 @@ WATERMARK = "Made by NikilPranav"
 
 REC_STYLE = "background:#d32f2f;color:white;font-weight:bold;padding:8px 16px;"
 STOP_STYLE = "background:#333;color:white;font-weight:bold;padding:8px 16px;"
+CAM_RETRY_MS = 2000
+CAM_MAX_RETRIES = 60
 
 DEFAULTS = {
-    "bg": "#101418", "pen": "#ffffff", "corner": CAM_CORNERS[0],
-    "size": CAM_SIZES[1], "width": 4.0, "startup": True,
+    "bg": "#101418",
+    "pen": "#ffffff",
+    "corner": CAM_CORNERS[0],
+    "size": CAM_SIZES[1],
+    "width": 4.0,
+    "startup": True,
 }
-
-WIN = sys.platform == "win32"
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if WIN else 0
-BELOW_NORMAL = 0x00004000 if WIN else 0
-
-# --------------------------------------------------------------- LICENSE ---
-# Host a tiny JSON file somewhere you control (a GitHub Gist's "raw" URL is
-# the easiest: create a gist with a file named status.json, then paste its
-# raw link below). Edit that file whenever you want to lock or unlock.
-#   Unlocked : {"status": "active"}
-#   Locked   : {"status": "locked", "message": "Please contact Nikil to renew."}
-LICENSE_URL = "https://gist.githubusercontent.com/Nikil-git/33441a58e1aa2fe75f6b7f3acdd501ca/raw/status.json"
-LICENSE_CHECK_INTERVAL_S = 6 * 3600     # re-check every 6 hours while running
-LICENSE_GRACE_S = 3 * 24 * 3600         # work offline up to 3 days on the last known state
-LICENSE_TIMEOUT_S = 8
 
 
 def find_ffmpeg():
@@ -113,379 +71,39 @@ def find_ffmpeg():
         return None
 
 
-def probe_encoder(ffmpeg):
-    """Returns 'h264_qsv' (Intel Quick Sync) if it really works, else 'libx264'."""
-    if not ffmpeg:
-        return "libx264"
-    try:
-        r = subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-             "testsrc=size=640x360:rate=10:duration=0.5", "-c:v", "h264_qsv",
-             "-f", "null", "-"],
-            capture_output=True, timeout=20, creationflags=NO_WINDOW)
-        return "h264_qsv" if r.returncode == 0 else "libx264"
-    except Exception:
-        return "libx264"
-
-
-# ------------------------------------------------------------------- license
-class LicenseGate:
-    """Background-checks LICENSE_URL and reports ("active"/"locked"/"unknown", message).
-    Never touches recorded files; it only tells MainWindow whether to allow use.
-    Fails safe-ish: no internet keeps the last known state for LICENSE_GRACE_S,
-    then locks with a "couldn't verify" message so the app can't be used forever
-    offline, but a short outage never interrupts a lecture."""
-
-    def __init__(self, settings, on_status, url=None):
-        self.settings = settings
-        self.on_status = on_status      # called from a worker thread with (status, message)
-        self.url = url if url is not None else LICENSE_URL   # read fresh, not frozen at import
-        self._stop = False
-
-    def start(self):
-        threading.Thread(target=self._loop, daemon=True).start()
-
-    def stop(self):
-        self._stop = True
-
-    def check_once(self):
-        """One check; updates the cache and calls on_status. Safe to call off the UI thread."""
-        status, message = self._fetch()
-        now = time.time()
-        if status in ("active", "locked"):
-            self.settings.setValue("lic/status", status)
-            self.settings.setValue("lic/message", message)
-            self.settings.setValue("lic/ts", now)
-            self.settings.sync()
-            self.on_status(status, message)
-            return
-        # fetch failed: fall back to the cached state within the grace period
-        cached = self.settings.value("lic/status", "")
-        ts = float(self.settings.value("lic/ts", 0) or 0)
-        if cached in ("active", "locked") and (now - ts) < LICENSE_GRACE_S:
-            self.on_status(cached, self.settings.value("lic/message", ""))
-        elif cached == "":
-            # very first run with no internet at all: don't brick a fresh install
-            self.on_status("active", "")
-        else:
-            self.on_status("locked", "Could not verify the licence (no internet for "
-                                     "too long). Please connect to the internet.")
-
-    def _fetch(self):
-        try:
-            req = urllib.request.Request(self.url, headers={"Cache-Control": "no-cache"})
-            with urllib.request.urlopen(req, timeout=LICENSE_TIMEOUT_S) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            status = str(data.get("status", "")).lower()
-            if status not in ("active", "locked"):
-                return "unknown", ""
-            return status, str(data.get("message", "Please contact the developer to renew."))
-        except Exception:
-            return "unknown", ""
-
-    def _loop(self):
-        self.check_once()
-        while not self._stop:
-            for _ in range(int(LICENSE_CHECK_INTERVAL_S * 10)):
-                if self._stop:
-                    return
-                time.sleep(0.1)
-            self.check_once()
-
-
 # ------------------------------------------------------------------- webcam
 class Webcam:
-    """Background thread: opens the webcam, keeps the latest square RGB frame,
-    reconnects by itself if the camera is missing or unplugged.
-    state: "off" | "waiting" | "on".  seq increases whenever frame changes."""
-
     def __init__(self):
         self.frame = None
-        self.seq = 0
         self.running = False
-        self.state = "off"
-        self._gen = 0
 
     def start(self):
-        if self.running:
-            return
-        self.running = True
-        self._gen += 1
-        self.state = "waiting"
-        threading.Thread(target=self._run, args=(self._gen,), daemon=True).start()
-
-    def stop(self):
-        self.running = False
-        self.frame = None
-        self.seq += 1
-        self.state = "off"
-
-    def _alive(self, gen):
-        return self.running and gen == self._gen
-
-    def _wait(self, gen, seconds):
-        end = time.time() + seconds
-        while self._alive(gen) and time.time() < end:
-            time.sleep(0.1)
-
-    def _open(self):
-        api = cv2.CAP_DSHOW if WIN else cv2.CAP_ANY
+        api = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
         cap = cv2.VideoCapture(0, api)
         if not cap.isOpened():
             cap.release()
-            return None
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        return cap
+            return False
+        self.running = True
+        threading.Thread(target=self._loop, args=(cap,), daemon=True).start()
+        return True
 
-    def _run(self, gen):
-        interval = 1.0 / CAM_FPS
-        while self._alive(gen):
-            cap = self._open()
-            if cap is None:
-                if gen == self._gen:
-                    self.state = "waiting"
-                self._wait(gen, CAM_RETRY_S)
+    def _loop(self, cap):
+        while self.running:
+            ok, img = cap.read()
+            if not ok:
+                time.sleep(0.05)
                 continue
-            self.state = "on"
-            fails, last = 0, 0.0
-            while self._alive(gen):
-                if not cap.grab():
-                    fails += 1
-                    if fails >= 40:
-                        break
-                    time.sleep(0.05)
-                    continue
-                fails = 0
-                now = time.time()
-                if now - last < interval:
-                    continue
-                ok, img = cap.retrieve()
-                if not ok or img is None:
-                    continue
-                last = now
-                h, w = img.shape[:2]
-                m = min(h, w)
-                y0, x0 = (h - m) // 2, (w - m) // 2
-                sq = cv2.resize(img[y0:y0 + m, x0:x0 + m], (CAM_RES, CAM_RES),
-                                interpolation=cv2.INTER_AREA)
-                self.frame = np.ascontiguousarray(cv2.cvtColor(sq, cv2.COLOR_BGR2RGB))
-                self.seq += 1
-            cap.release()
-            if gen == self._gen:
-                self.frame = None
-                self.seq += 1
-                self.state = "waiting" if self.running else "off"
-
-
-# ----------------------------------------------------------------- recorder
-class Recorder:
-    """Streams frames to ffmpeg and microphone audio to a wav file while
-    recording, then muxes (no re-encoding) when stopped."""
-
-    def __init__(self, base, ffmpeg, encoder, on_done):
-        self.base = base
-        self.ffmpeg = ffmpeg
-        self.encoder = encoder
-        self.on_done = on_done
-        self.video_tmp = base + "_video.mp4"
-        self.wav = base + ".wav"
-        self.final = base + ".mp4"
-        self.log_path = base + "_ffmpeg.log"
-        self.vq = queue.Queue(maxsize=VIDEO_QUEUE)
-        self.aq = None
-        self.proc = None
-        self.cvw = None
-        self.log = None
-        self.stream = None
-        self.wf = None
-        self.wfile = None
-        self.athread = None
-        self.vthread = None
-        self.rate = AUDIO_RATE
-        self.paused = False
-        self.frames = 0
-        self.error = ""
-        self.audio_error = ""
-
-    def start(self, use_mic=True):
-        os.makedirs(OUT_DIR, exist_ok=True)
-        if self.ffmpeg:
-            cmd = [self.ffmpeg, "-y", "-f", "rawvideo", "-pix_fmt", "bgra",
-                   "-s", f"{CANVAS_W}x{CANVAS_H}", "-r", str(FPS), "-i", "-", "-an"]
-            if self.encoder == "h264_qsv":
-                cmd += ["-c:v", "h264_qsv", "-preset", "veryfast",
-                        "-global_quality", "27", "-look_ahead", "0", "-pix_fmt", "nv12"]
-            else:
-                cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                        "-threads", "2", "-pix_fmt", "yuv420p"]
-            cmd += ["-g", str(FPS * 2), self.video_tmp]
-            self.log = open(self.log_path, "wb")
-            self.proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.log,
-                creationflags=NO_WINDOW | BELOW_NORMAL)
-        else:
-            self.cvw = cv2.VideoWriter(self.video_tmp, cv2.VideoWriter_fourcc(*"mp4v"),
-                                       FPS, (CANVAS_W, CANVAS_H))
-            if not self.cvw.isOpened():
-                raise RuntimeError("Could not start the video writer.")
-        if use_mic:
-            self._open_mic()
-        self.vthread = threading.Thread(target=self._video_loop, daemon=True)
-        self.vthread.start()
-
-    def _open_mic(self):
-        if sd is None:
-            self.audio_error = "sounddevice is not installed."
-            return
-        try:
-            dev = sd.query_devices(kind="input")
-            dev_id = sd.default.device[0]
-            if dev_id is None or dev_id < 0:
-                dev_id = None
-            if int(dev.get("max_input_channels", 0)) < 1:
-                raise RuntimeError("No microphone input device is available.")
-            rates = []
-            for r in (int(dev.get("default_samplerate") or AUDIO_RATE),
-                      AUDIO_RATE, 48000, 44100, 32000, 22050):
-                if r not in rates:
-                    rates.append(r)
-            last = None
-            for r in rates:
-                try:
-                    sd.check_input_settings(device=dev_id, channels=1,
-                                            dtype="int16", samplerate=r)
-                    self._begin_audio(r)
-                    self.stream = sd.InputStream(device=dev_id, samplerate=r, channels=1,
-                                                 dtype="int16", latency="high",
-                                                 callback=self._audio_cb)
-                    self.stream.start()
-                    return
-                except Exception as ex:
-                    last = ex
-                    self._abort_audio()
-            raise RuntimeError(str(last or "Could not open the microphone."))
-        except Exception as ex:
-            self.audio_error = str(ex)
-
-    def _begin_audio(self, rate):
-        self.rate = rate
-        self.aq = queue.Queue()
-        self.wfile = open(self.wav, "wb", buffering=IO_BUFFER)
-        self.wf = wave.open(self.wfile, "wb")
-        self.wf.setnchannels(1)
-        self.wf.setsampwidth(2)
-        self.wf.setframerate(rate)
-        self.athread = threading.Thread(target=self._audio_loop, daemon=True)
-        self.athread.start()
-
-    def _abort_audio(self):
-        if self.aq is not None:
-            self.aq.put(None)
-            self.athread.join()
-            self.aq = None
-            try:
-                os.remove(self.wav)
-            except OSError:
-                pass
-
-    def _audio_cb(self, indata, frames, time_info, status):
-        if not self.paused:
-            self.aq.put_nowait(indata.copy())
-
-    def _audio_loop(self):
-        try:
-            while True:
-                chunk = self.aq.get()
-                if chunk is None:
-                    break
-                self.wf.writeframes(chunk.tobytes())
-        finally:
-            self.wf.close()
-            self.wfile.close()
-
-    def push(self, data, count):
-        for _ in range(count):
-            try:
-                self.vq.put_nowait(data)
-            except queue.Full:
-                break
-            self.frames += 1
-
-    def _write(self, data):
-        if self.proc is not None:
-            self.proc.stdin.write(data)
-        else:
-            arr = np.frombuffer(data, np.uint8).reshape(CANVAS_H, CANVAS_W, 4)
-            self.cvw.write(np.ascontiguousarray(arr[:, :, :3]))
-
-    def _video_loop(self):
-        ok = True
-        while True:
-            data = self.vq.get()
-            if data is None:
-                break
-            if ok:
-                try:
-                    self._write(data)
-                except Exception as ex:
-                    ok = False
-                    self.error = str(ex)
-        self._finish(ok)
+            h, w = img.shape[:2]
+            m = min(h, w)
+            y0, x0 = (h - m) // 2, (w - m) // 2
+            sq = cv2.resize(img[y0:y0 + m, x0:x0 + m], (CAM_RES, CAM_RES),
+                            interpolation=cv2.INTER_AREA)
+            self.frame = np.ascontiguousarray(cv2.cvtColor(sq, cv2.COLOR_BGR2RGB))
+        cap.release()
 
     def stop(self):
-        if self.stream is not None:
-            try:
-                self.stream.stop()
-                self.stream.close()
-            except Exception:
-                pass
-        self.vq.put(None)
-
-    def _finish(self, ok):
-        hw_failed = False
-        try:
-            rc = 0
-            if self.proc is not None:
-                try:
-                    self.proc.stdin.close()
-                except Exception:
-                    pass
-                rc = self.proc.wait()
-                self.log.close()
-            elif self.cvw is not None:
-                self.cvw.release()
-            if self.aq is not None:
-                self.aq.put(None)
-                self.athread.join()
-            if rc != 0 or not ok:
-                hw_failed = self.encoder != "libx264"
-                extra = " Quick Sync failed - the software encoder will be used next time." \
-                    if hw_failed else ""
-                self.on_done(f"Encoding failed (see {self.log_path}).{extra}", hw_failed)
-                return
-            has_audio = (self.aq is not None and os.path.exists(self.wav)
-                         and os.path.getsize(self.wav) > 44)
-            note = ""
-            if has_audio and self.ffmpeg:
-                subprocess.run(
-                    [self.ffmpeg, "-y", "-i", self.video_tmp, "-i", self.wav,
-                     "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", self.final],
-                    check=True, capture_output=True, creationflags=NO_WINDOW)
-                os.remove(self.video_tmp)
-                os.remove(self.wav)
-            else:
-                os.replace(self.video_tmp, self.final)
-                if has_audio:
-                    note = " (ffmpeg not found: audio kept as a separate .wav file)"
-            try:
-                os.remove(self.log_path)
-            except OSError:
-                pass
-            self.on_done(f"Saved: {self.final}{note}", False)
-        except Exception as ex:
-            self.on_done(f"Saved raw files in {OUT_DIR} (finishing failed: {ex})", False)
+        self.running = False
+        self.frame = None
 
 
 # -------------------------------------------------------------------- board
@@ -493,75 +111,199 @@ class Board(QWidget):
     def __init__(self):
         super().__init__()
         self.bg = QColor("#101418")
-        self.image = QImage(CANVAS_W, CANVAS_H, QImage.Format.Format_RGB32)
-        self.image.fill(self.bg)
+
+        # Multi-layer annotation storage. One layer for the whiteboard, one per PDF page.
+        self.layers = {}
+        board_img = QImage(CANVAS_W, CANVAS_H, QImage.Format.Format_ARGB32_Premultiplied)
+        board_img.fill(Qt.GlobalColor.transparent)
+        self.layers["board"] = board_img
+        self._active_key = "board"
+        self.image = board_img
+
         self.pen_color = QColor("#ffffff")
         self.base_width = 4.0
         self.eraser_on = False
-        self.undo_stack = []            # list of (QByteArray PNG, background colour)
+        self.highlighter_on = False
+        self.undo_stack = []
         self.drawing = False
         self.last = None
+
         self.laser_on = False
         self.laser_pos = None
-        self.laser_r = int(34 * S)
+
         self.cam = Webcam()
         self.cam_on = False
         self.cam_diam = CAM_SIZES[1]
         self.cam_corner = CAM_CORNERS[0]
-        self.version = 0
-        self.locked = False             # set by the license gate
 
-        self._wm_font = QFont()
-        self._wm_font.setPixelSize(int(26 * S))
-        self._wm_font.setBold(True)
-        fm = QFontMetrics(self._wm_font)
-        bw = fm.horizontalAdvance(WATERMARK) + int(36 * S)
-        bh = fm.height() + int(10 * S)
-        self._wm_rect = QRectF((CANVAS_W - bw) / 2, CANVAS_H - bh - int(22 * S), bw, bh)
+        # PDF state
+        self.pdf_doc = None
+        self.pdf_path = ""
+        self.pdf_mode = False
+        self.pdf_current_page = 0
+        self.pdf_page_image = None
 
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
         self.setMinimumSize(640, 360)
 
+    # --- layer helpers
+    def _set_layer(self, key):
+        if key not in self.layers:
+            img = QImage(CANVAS_W, CANVAS_H, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            self.layers[key] = img
+        self._active_key = key
+        self.image = self.layers[key]
+        self.undo_stack.clear()
+
+    # --- coordinate mapping
     def _view(self):
         s = min(self.width() / CANVAS_W, self.height() / CANVAS_H)
-        return s, (self.width() - CANVAS_W * s) / 2, (self.height() - CANVAS_H * s) / 2
+        w, h = CANVAS_W * s, CANVAS_H * s
+        return s, (self.width() - w) / 2, (self.height() - h) / 2
 
     def _to_canvas(self, p):
         s, x0, y0 = self._view()
         return QPointF((p.x() - x0) / s, (p.y() - y0) / s)
 
-    def _to_widget_rect(self, r):
-        s, x0, y0 = self._view()
-        return QRectF(x0 + r.x() * s, y0 + r.y() * s,
-                      r.width() * s, r.height() * s).toAlignedRect().adjusted(-2, -2, 2, 2)
+    # --- PDF loading and navigation
+    def load_pdf(self, path):
+        if not HAS_FITZ:
+            return False
+        try:
+            if self.pdf_doc is not None:
+                self.pdf_doc.close()
+            self.pdf_doc = fitz.open(path)
+            if len(self.pdf_doc) == 0:
+                self.pdf_doc.close()
+                self.pdf_doc = None
+                return False
+            self.pdf_path = path
+            for k in list(self.layers.keys()):
+                if k.startswith("pdf_"):
+                    del self.layers[k]
+            self.pdf_current_page = 0
+            self._goto_pdf_page(0, force_mode=True)
+            return True
+        except Exception:
+            self.pdf_doc = None
+            return False
 
-    def _cam_rect(self):
-        d, m = self.cam_diam, int(30 * S)
-        x = m if "left" in self.cam_corner else CANVAS_W - d - m
-        y = m if "top" in self.cam_corner else CANVAS_H - d - m
-        return QRectF(x, y, d, d)
+    def close_pdf(self):
+        if self.pdf_doc is not None:
+            try:
+                self.pdf_doc.close()
+            except Exception:
+                pass
+        self.pdf_doc = None
+        self.pdf_path = ""
+        self.pdf_page_image = None
+        self.pdf_mode = False
+        self.pdf_current_page = 0
+        for k in list(self.layers.keys()):
+            if k.startswith("pdf_"):
+                del self.layers[k]
+        self._set_layer("board")
+        self.update()
 
-    def _laser_rect(self, pt):
-        if pt is None:
+    def _render_pdf_page(self, page_num):
+        if self.pdf_doc is None:
             return None
-        r = self.laser_r + 3
-        return QRectF(pt.x() - r, pt.y() - r, 2 * r, 2 * r)
+        page = self.pdf_doc[page_num]
+        pw, ph = page.rect.width, page.rect.height
+        scale = min(CANVAS_W / pw, CANVAS_H / ph)
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+        qimg = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                      QImage.Format.Format_RGB888).copy()
+        canvas = QImage(CANVAS_W, CANVAS_H, QImage.Format.Format_RGB32)
+        canvas.fill(QColor("#ffffff"))
+        p = QPainter(canvas)
+        x = (CANVAS_W - pix.width) // 2
+        y = (CANVAS_H - pix.height) // 2
+        p.drawImage(x, y, qimg)
+        p.end()
+        return canvas
 
-    def touch(self, *rects):
-        self.version += 1
-        if not rects:
-            self.update()
+    def _goto_pdf_page(self, page_num, force_mode=False):
+        if self.pdf_doc is None:
             return
-        for r in rects:
-            if r is not None:
-                self.update(self._to_widget_rect(r))
+        if not (0 <= page_num < len(self.pdf_doc)):
+            return
+        self.pdf_current_page = page_num
+        self.pdf_page_image = self._render_pdf_page(page_num)
+        self._set_layer(f"pdf_{page_num}")
+        if force_mode or not self.pdf_mode:
+            self.pdf_mode = True
+        self.update()
+
+    def set_pdf_mode(self, on):
+        if on and self.pdf_doc is None:
+            return
+        if on == self.pdf_mode:
+            return
+        self.pdf_mode = on
+        if on:
+            if self.pdf_page_image is None:
+                self.pdf_page_image = self._render_pdf_page(self.pdf_current_page)
+            self._set_layer(f"pdf_{self.pdf_current_page}")
+        else:
+            self._set_layer("board")
+        self.update()
+
+    def pdf_next_page(self):
+        if self.pdf_doc is None:
+            return
+        if self.pdf_current_page < len(self.pdf_doc) - 1:
+            self._goto_pdf_page(self.pdf_current_page + 1)
+
+    def pdf_prev_page(self):
+        if self.pdf_doc is None:
+            return
+        if self.pdf_current_page > 0:
+            self._goto_pdf_page(self.pdf_current_page - 1)
+
+    def set_highlighter(self, on):
+        self.highlighter_on = on
+        if on:
+            self.eraser_on = False
+
+    # --- overlays (webcam, laser, watermark)
+    def _draw_watermark(self, p):
+        font = p.font()
+        font.setPointSize(20)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(WATERMARK)
+        th = fm.height()
+        pad_x, pad_y = 18, 10
+        box_w = tw + pad_x * 2
+        box_h = th + pad_y
+        x = (CANVAS_W - box_w) / 2
+        y = CANVAS_H - box_h - 22
+        rect = QRectF(x, y, box_w, box_h)
+        if self.bg.lightness() < 128:
+            fill = QColor(0, 0, 0, 120)
+            fg = QColor(255, 255, 255, 210)
+        else:
+            fill = QColor(255, 255, 255, 210)
+            fg = QColor(0, 0, 0, 190)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(rect, 14, 14)
+        p.setPen(fg)
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, WATERMARK)
+        p.setBrush(Qt.BrushStyle.NoBrush)
 
     def _draw_overlays(self, p):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         frame = self.cam.frame if self.cam_on else None
         if frame is not None:
-            rect = self._cam_rect()
+            d, m = self.cam_diam, 30
+            x = m if "left" in self.cam_corner else CANVAS_W - d - m
+            y = m if "top" in self.cam_corner else CANVAS_H - d - m
+            rect = QRectF(x, y, d, d)
             qimg = QImage(frame.data, frame.shape[1], frame.shape[0],
                           frame.strides[0], QImage.Format.Format_RGB888)
             path = QPainterPath()
@@ -570,127 +312,109 @@ class Board(QWidget):
             p.setClipPath(path)
             p.drawImage(rect, qimg)
             p.restore()
-            p.setPen(QPen(QColor("white"), 4))
+            p.setPen(QPen(QColor("white"), 5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(rect)
         if self.laser_pos is not None:
-            c, r = self.laser_pos, self.laser_r
-            g = QRadialGradient(c, r)
+            c = self.laser_pos
+            g = QRadialGradient(c, 34)
             g.setColorAt(0.0, QColor(255, 60, 60, 255))
             g.setColorAt(0.3, QColor(255, 30, 30, 220))
             g.setColorAt(1.0, QColor(255, 0, 0, 0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(g))
-            p.drawEllipse(c, r, r)
+            p.drawEllipse(c, 34, 34)
             p.setBrush(QColor(255, 255, 255))
-            p.drawEllipse(c, 3, 3)
-        if self.bg.lightness() < 128:
-            fill, fg = QColor(0, 0, 0, 120), QColor(255, 255, 255, 210)
+            p.drawEllipse(c, 4, 4)
+        self._draw_watermark(p)
+
+    def _draw_canvas(self, p):
+        # Background: PDF page or plain board colour
+        if self.pdf_mode and self.pdf_page_image is not None:
+            p.drawImage(0, 0, self.pdf_page_image)
         else:
-            fill, fg = QColor(255, 255, 255, 210), QColor(0, 0, 0, 190)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill)
-        p.drawRoundedRect(self._wm_rect, 12, 12)
-        p.setFont(self._wm_font)
-        p.setPen(fg)
-        p.drawText(self._wm_rect, Qt.AlignmentFlag.AlignCenter, WATERMARK)
+            p.fillRect(QRectF(0, 0, CANVAS_W, CANVAS_H), self.bg)
+        # Annotations of the active layer
+        p.drawImage(0, 0, self.image)
+        # Overlays
+        self._draw_overlays(p)
 
     def render_frame(self):
-        img = self.image.copy()
+        img = QImage(CANVAS_W, CANVAS_H, QImage.Format.Format_RGB32)
         p = QPainter(img)
-        self._draw_overlays(p)
+        self._draw_canvas(p)
         p.end()
         return img
 
-    def paintEvent(self, ev):
+    def paintEvent(self, _):
         s, x0, y0 = self._view()
         p = QPainter(self)
-        p.fillRect(ev.rect(), QColor("#222"))
-        if abs(s - 1.0) > 0.01:
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.fillRect(self.rect(), QColor("#222"))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.translate(x0, y0)
         p.scale(s, s)
-        p.drawImage(0, 0, self.image)
-        self._draw_overlays(p)
+        self._draw_canvas(p)
 
-    # ---- undo: PNG-compressed in RAM (a flat whiteboard compresses hugely)
+    # --- drawing
     def push_undo(self):
-        buf = QByteArray()
-        qbuf = QBuffer(buf)
-        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
-        self.image.save(qbuf, "PNG")
-        qbuf.close()
-        self.undo_stack.append((buf, QColor(self.bg)))
+        self.undo_stack.append(self.image.copy())
         if len(self.undo_stack) > MAX_UNDO:
             self.undo_stack.pop(0)
 
     def undo(self):
-        if not self.undo_stack:
-            return
-        buf, bg = self.undo_stack.pop()
-        self.image.loadFromData(buf, "PNG")
-        self.bg = bg
-        self.touch()
+        if self.undo_stack:
+            prev = self.undo_stack.pop()
+            painter = QPainter(self.image)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.drawImage(0, 0, prev)
+            painter.end()
+            self.update()
 
     def clear(self):
         self.push_undo()
-        self.image.fill(self.bg)
-        self.touch()
+        self.image.fill(Qt.GlobalColor.transparent)
+        self.update()
 
-    def set_background(self, color, undoable=True):
-        if undoable:
-            self.push_undo()
+    def set_background(self, color, clear=False):
         self.bg = QColor(color)
-        self.image.fill(self.bg)
-        self.touch()
-
-    def set_cam(self, corner=None, diam=None):
-        old = self._cam_rect()
-        if corner:
-            self.cam_corner = corner
-        if diam:
-            self.cam_diam = diam
-        self.touch(old, self._cam_rect())
+        if clear:
+            self.image.fill(Qt.GlobalColor.transparent)
+        self.update()
 
     def set_laser(self, on):
-        old = self.laser_pos
         self.laser_on = on
         self.laser_pos = None
         self.drawing = False
-        self.touch(self._laser_rect(old))
-
-    def _move_laser(self, pt):
-        old = self.laser_pos
-        self.laser_pos = pt
-        self.touch(self._laser_rect(old), self._laser_rect(pt))
+        self.update()
 
     def _segment(self, p0, p1, pressure, erase):
         painter = QPainter(self.image)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if erase:
-            w = 45 * S
-            pen = QPen(self.bg, w)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            pen = QPen(Qt.GlobalColor.transparent, 45)
+        elif self.highlighter_on:
+            color = QColor(self.pen_color)
+            color.setAlpha(100)
+            pen = QPen(color, self.base_width * 6)
         else:
-            w = self.base_width * (0.25 + 1.25 * max(0.0, min(1.0, pressure)))
-            pen = QPen(self.pen_color, w)
+            width = self.base_width * (0.25 + 1.25 * max(0.0, min(1.0, pressure)))
+            pen = QPen(self.pen_color, width)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.drawLine(p0, p1)
         painter.end()
-        m = w + 4
-        self.touch(QRectF(p0, p1).normalized().adjusted(-m, -m, m, m))
+        self.update()
 
     def _press(self, pos, pressure, erase):
-        if self.locked:
-            return
         self.push_undo()
         self.drawing = True
         self.last = self._to_canvas(pos)
         self._segment(self.last, self.last, pressure, erase)
 
     def _move(self, pos, pressure, erase):
-        if self.locked or not self.drawing:
+        if not self.drawing:
             return
         cur = self._to_canvas(pos)
         self._segment(self.last, cur, pressure, erase)
@@ -702,14 +426,13 @@ class Board(QWidget):
     def tabletEvent(self, e):
         t = e.type()
         if t == QEvent.Type.TabletLeaveProximity:
-            self._move_laser(None)
-            e.accept()
-            return
-        if self.locked:
+            self.laser_pos = None
+            self.update()
             e.accept()
             return
         if self.laser_on:
-            self._move_laser(self._to_canvas(e.position()))
+            self.laser_pos = self._to_canvas(e.position())
+            self.update()
             e.accept()
             return
         erase = (self.eraser_on or
@@ -723,18 +446,16 @@ class Board(QWidget):
         e.accept()
 
     def mousePressEvent(self, e):
-        if self.locked:
-            return
         if self.laser_on:
-            self._move_laser(self._to_canvas(e.position()))
+            self.laser_pos = self._to_canvas(e.position())
+            self.update()
         elif e.button() == Qt.MouseButton.LeftButton:
             self._press(e.position(), 0.6, self.eraser_on)
 
     def mouseMoveEvent(self, e):
-        if self.locked:
-            return
         if self.laser_on:
-            self._move_laser(self._to_canvas(e.position()))
+            self.laser_pos = self._to_canvas(e.position())
+            self.update()
         else:
             self._move(e.position(), 0.6, self.eraser_on)
 
@@ -743,50 +464,17 @@ class Board(QWidget):
 
     def leaveEvent(self, e):
         if self.laser_pos is not None:
-            self._move_laser(None)
-
-
-# ------------------------------------------------------------ lock overlay
-class LockOverlay(QWidget):
-    """Full-board translucent cover shown when the licence check says 'locked'.
-    Purely visual/input-blocking - it never deletes or touches saved videos."""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setStyleSheet("background: rgba(10,10,10,235);")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(40, 40, 40, 40)
-        self.title = QLabel("Software locked")
-        self.title.setStyleSheet("color:#ff6b6b;font-size:26px;font-weight:bold;")
-        self.msg = QLabel("")
-        self.msg.setStyleSheet("color:white;font-size:16px;")
-        self.msg.setWordWrap(True)
-        for w in (self.title, self.msg):
-            w.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addStretch()
-        lay.addWidget(self.title)
-        lay.addWidget(self.msg)
-        lay.addStretch()
-        self.hide()
-
-    def show_message(self, text):
-        self.msg.setText(text or "Please contact the developer to continue using this software.")
-        self.setGeometry(self.parent().rect())
-        self.show()
-        self.raise_()
+            self.laser_pos = None
+            self.update()
 
 
 # ----------------------------------------------------------- settings dialog
 class SettingsDialog(QDialog):
-    """Startup tab where the teacher sets board look and webcam placement."""
-
     def __init__(self, parent=None, cfg=None):
         super().__init__(parent)
         cfg = dict(cfg or DEFAULTS)
         self.setWindowTitle("Physics Software - Settings")
         self.setMinimumWidth(420)
-
         form = QFormLayout()
 
         self.bg_combo = QComboBox()
@@ -815,7 +503,8 @@ class SettingsDialog(QDialog):
         form.addRow("Webcam position:", self.corner_combo)
 
         self.size_combo = QComboBox()
-        for label, val in zip(("Small", "Medium", "Large"), CAM_SIZES):
+        for label, val in (("Small", CAM_SIZES[0]), ("Medium", CAM_SIZES[1]),
+                           ("Large", CAM_SIZES[2])):
             self.size_combo.addItem(label, val)
         idx = self.size_combo.findData(cfg["size"])
         self.size_combo.setCurrentIndex(idx if idx >= 0 else 1)
@@ -826,6 +515,8 @@ class SettingsDialog(QDialog):
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
                                    QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Save")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancel")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
@@ -836,7 +527,8 @@ class SettingsDialog(QDialog):
 
     def _bg_changed(self):
         dark = QColor(self.bg_combo.currentData()).lightness() < 128
-        idx = self.pen_combo.findData("#ffffff" if dark else "#000000")
+        want = "#ffffff" if dark else "#000000"
+        idx = self.pen_combo.findData(want)
         if idx >= 0:
             self.pen_combo.setCurrentIndex(idx)
 
@@ -853,86 +545,47 @@ class SettingsDialog(QDialog):
 
 # --------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
-    finished = pyqtSignal(str, bool)
-    encoder_probed = pyqtSignal(str)
-    license_status = pyqtSignal(str, str)
+    finished = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Physics Software")
-        self.resize(1280, 780)
+        self.setWindowTitle("Physics Software - Made by NikilPranav")
+        self.resize(1280, 820)
         self.board = Board()
         self.setCentralWidget(self.board)
-        self.lock_overlay = LockOverlay(self.board)
 
         self.store = QSettings("PhysicsSoftware", "PhysicsBoard")
         self.cfg = self._load_settings()
 
-        self.rec = None
+        self.recording = False
         self.paused = False
         self.paused_total = 0.0
         self.pause_started = 0.0
+        self.writer = None
         self.t0 = 0.0
-        self.workers = []
-        self._frame_sig = None
-        self._frame_bytes = None
-        self._seen_cam_seq = -1
-
+        self.frames_written = 0
+        self.raw_video = ""
+        self.base = ""
+        self.audio_chunks = []
+        self.stream = None
         self.rec_timer = QTimer(self)
         self.rec_timer.timeout.connect(self._grab_frame)
         self.clock = QTimer(self)
-        self.clock.setTimerType(Qt.TimerType.CoarseTimer)   # fewer wake-ups, saves power
         self.clock.timeout.connect(self._tick_label)
         self.ui_timer = QTimer(self)
-        self.ui_timer.timeout.connect(self._refresh_cam)
-        self.cam_watch = QTimer(self)
-        self.cam_watch.setTimerType(Qt.TimerType.CoarseTimer)
-        self.cam_watch.timeout.connect(self._update_cam_label)
+        self.ui_timer.timeout.connect(self.board.update)
         self.finished.connect(self._on_saved)
-        self.encoder_probed.connect(self._on_probed)
-        self.license_status.connect(self._on_license)
-
-        self.ffmpeg = find_ffmpeg()
-        self.encoder = str(self.store.value("encoder", "") or "")
-        if self.encoder not in ("libx264", "h264_qsv"):
-            self.encoder = "libx264"
-            threading.Thread(
-                target=lambda: self.encoder_probed.emit(probe_encoder(self.ffmpeg)),
-                daemon=True).start()
-
-        self.license = LicenseGate(
-            self.store, lambda st, msg: self.license_status.emit(st, msg))
-        self.license.start()
+        self._cam_retries = 0
 
         self._build_toolbars()
-        self._apply_settings(self.cfg, undoable=False)
-        self._set_cam(True)
-        self.statusBar().showMessage("Checking licence...")
+        self._apply_settings(self.cfg, clear_board=False)
+        self._start_webcam()
+        self.statusBar().showMessage("Ready. Load a PDF or write on the board.")
 
         if self.cfg.get("startup", True):
             QTimer.singleShot(200, self._open_settings)
 
-    # ---------------------------------------------------------- licence
-    def _on_license(self, status, message):
-        locked = status == "locked"
-        self.board.locked = locked
-        if locked:
-            if self.recording:
-                self.stop_recording()           # stop cleanly; already-saved files are kept
-            self.lock_overlay.show_message(message)
-            self.statusBar().showMessage("This software is locked.")
-        else:
-            self.lock_overlay.hide()
-            self.statusBar().showMessage("Ready.")
-        self.rec_btn.setEnabled(not locked)
-        self.pause_btn.setEnabled(not locked and self.recording)
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        if self.lock_overlay.isVisible():
-            self.lock_overlay.setGeometry(self.board.rect())
-
-    # ---------------------------------------------------------- settings
+    # --- settings
     def _load_settings(self):
         s = self.store
         return {
@@ -946,40 +599,43 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self):
         s = self.store
-        for k in ("bg", "pen", "corner", "size", "width", "startup"):
-            s.setValue(k, self.cfg[k])
+        s.setValue("bg", self.cfg["bg"])
+        s.setValue("pen", self.cfg["pen"])
+        s.setValue("corner", self.cfg["corner"])
+        s.setValue("size", self.cfg["size"])
+        s.setValue("width", self.cfg["width"])
+        s.setValue("startup", self.cfg["startup"])
         s.sync()
 
-    def _apply_settings(self, cfg, undoable=True):
-        if QColor(cfg["bg"]) != self.board.bg:
-            self.board.set_background(cfg["bg"], undoable=undoable)
+    def _apply_settings(self, cfg, clear_board=True):
+        self.board.set_background(cfg["bg"], clear=clear_board)
         self.board.pen_color = QColor(cfg["pen"])
         self.board.base_width = float(cfg["width"])
-        self.board.set_cam(cfg["corner"] if cfg["corner"] in CAM_CORNERS else None,
-                           cfg["size"] if cfg["size"] in CAM_SIZES else None)
-        self.corner_btn.setText(f"Corner: {self.board.cam_corner}")
-        self.camsize_btn.setText("Cam size: " + "SML"[CAM_SIZES.index(self.board.cam_diam)])
-        self.width_slider.blockSignals(True)
-        self.width_slider.setValue(int(self.board.base_width))
-        self.width_slider.blockSignals(False)
+        if cfg["corner"] in CAM_CORNERS:
+            self.board.cam_corner = cfg["corner"]
+        if cfg["size"] in CAM_SIZES:
+            self.board.cam_diam = cfg["size"]
+        if hasattr(self, "corner_btn"):
+            self.corner_btn.setText(f"Corner: {self.board.cam_corner}")
+        if hasattr(self, "camsize_btn"):
+            self.camsize_btn.setText("Cam size: " + "SML"[CAM_SIZES.index(self.board.cam_diam)])
+        if hasattr(self, "width_slider"):
+            self.width_slider.blockSignals(True)
+            self.width_slider.setValue(int(self.board.base_width))
+            self.width_slider.blockSignals(False)
+        self.board.update()
 
     def _open_settings(self):
-        if self.board.locked:
-            return
         dlg = SettingsDialog(self, self.cfg)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg = dlg.values()
             self._save_settings()
-            self._apply_settings(self.cfg)
+            self._apply_settings(self.cfg, clear_board=False)
             self.statusBar().showMessage("Settings saved.")
 
-    def _on_probed(self, enc):
-        self.encoder = enc
-        self.store.setValue("encoder", enc)
-        self.store.sync()
-
-    # ----------------------------------------------------------- toolbars
+    # --- toolbars
     def _build_toolbars(self):
+        # Row 1
         tb = QToolBar()
         tb.setMovable(False)
         self.addToolBar(tb)
@@ -1006,13 +662,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.laser_btn)
         tb.addSeparator()
 
-        self.cam_btn = QPushButton("Camera")
-        self.cam_btn.setCheckable(True)
-        self.cam_btn.setChecked(True)
-        self.cam_btn.toggled.connect(self._set_cam)
-        tb.addWidget(self.cam_btn)
-
-        self.cam_status = QLabel("  Camera: starting…  ")
+        self.cam_status = QLabel("  Camera: starting  ")
         self.cam_status.setStyleSheet("font-weight:bold;padding:4px 10px;")
         tb.addWidget(self.cam_status)
 
@@ -1030,6 +680,7 @@ class MainWindow(QMainWindow):
 
         self.addToolBarBreak()
 
+        # Row 2
         tb2 = QToolBar()
         tb2.setMovable(False)
         self.addToolBar(tb2)
@@ -1066,14 +717,63 @@ class MainWindow(QMainWindow):
             b.clicked.connect(fn)
             tb2.addWidget(b)
 
+        self.addToolBarBreak()
+
+        # Row 3 - PDF controls
+        tb3 = QToolBar()
+        tb3.setMovable(False)
+        self.addToolBar(tb3)
+
+        self.load_pdf_btn = QPushButton("Load PDF")
+        self.load_pdf_btn.clicked.connect(self._open_pdf)
+        tb3.addWidget(self.load_pdf_btn)
+
+        self.close_pdf_btn = QPushButton("Close PDF")
+        self.close_pdf_btn.clicked.connect(self._close_pdf)
+        self.close_pdf_btn.setEnabled(False)
+        tb3.addWidget(self.close_pdf_btn)
+
+        self.pdf_mode_btn = QPushButton("Switch to PDF")
+        self.pdf_mode_btn.clicked.connect(self._toggle_pdf_mode)
+        self.pdf_mode_btn.setEnabled(False)
+        tb3.addWidget(self.pdf_mode_btn)
+
+        tb3.addSeparator()
+
+        self.prev_page_btn = QPushButton("Prev Page")
+        self.prev_page_btn.clicked.connect(self._prev_page)
+        self.prev_page_btn.setEnabled(False)
+        tb3.addWidget(self.prev_page_btn)
+
+        self.page_label = QLabel("  No PDF  ")
+        self.page_label.setStyleSheet("font-weight:bold;padding:4px 8px;")
+        tb3.addWidget(self.page_label)
+
+        self.next_page_btn = QPushButton("Next Page")
+        self.next_page_btn.clicked.connect(self._next_page)
+        self.next_page_btn.setEnabled(False)
+        tb3.addWidget(self.next_page_btn)
+
+        tb3.addSeparator()
+
+        self.highlighter_btn = QPushButton("Highlighter")
+        self.highlighter_btn.setCheckable(True)
+        self.highlighter_btn.toggled.connect(self._toggle_highlighter)
+        tb3.addWidget(self.highlighter_btn)
+
+        # Shortcuts
         for key, fn in (("Ctrl+Z", self.board.undo), ("Ctrl+R", self.toggle_recording),
                         ("Ctrl+P", self.toggle_pause), ("L", self.laser_btn.toggle),
-                        ("Ctrl+,", self._open_settings), ("F11", self._toggle_fullscreen)):
+                        ("Ctrl+,", self._open_settings), ("F11", self._toggle_fullscreen),
+                        ("Ctrl+O", self._open_pdf), ("Ctrl+Shift+P", self._toggle_pdf_mode),
+                        ("Ctrl+Left", self._prev_page), ("Ctrl+Right", self._next_page),
+                        ("Ctrl+H", self.highlighter_btn.toggle)):
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
             a.triggered.connect(fn)
             self.addAction(a)
 
+    # --- toolbar actions
     def _set_color(self, c):
         self.board.pen_color = QColor(c)
         self.eraser_btn.setChecked(False)
@@ -1081,7 +781,7 @@ class MainWindow(QMainWindow):
 
     def _flip_bg(self):
         dark = self.board.bg.lightness() < 128
-        self.board.set_background("#ffffff" if dark else "#101418")
+        self.board.set_background("#ffffff" if dark else "#101418", clear=False)
         self.board.pen_color = QColor("#000000" if dark else "#ffffff")
         self.cfg["bg"] = self.board.bg.name()
         self.cfg["pen"] = self.board.pen_color.name()
@@ -1095,93 +795,146 @@ class MainWindow(QMainWindow):
         default = os.path.join(OUT_DIR, datetime.now().strftime("board_%Y%m%d_%H%M%S.png"))
         path, _ = QFileDialog.getSaveFileName(self, "Save board", default, "PNG (*.png)")
         if path:
-            self.board.image.save(path)
+            self.board.render_frame().save(path)
 
-    # ------------------------------------------------------------- webcam
-    def _set_cam(self, on):
-        if on:
+    # --- webcam
+    def _start_webcam(self):
+        if self.board.cam.start():
             self.board.cam_on = True
-            self.board.cam.start()
-            self.ui_timer.start(66)             # ~15fps preview refresh, matches CAM_FPS
-            self.cam_watch.start(800)
-            self._update_cam_label()
-        else:
-            self.board.cam.stop()
-            self.board.cam_on = False
-            self.ui_timer.stop()
-            self.cam_watch.stop()
-            self.cam_status.setText("  Camera: Off  ")
-            self.cam_status.setStyleSheet("font-weight:bold;padding:4px 10px;")
-            self.board.touch(self.board._cam_rect())
-
-    def _refresh_cam(self):
-        cam = self.board.cam
-        if cam.seq != self._seen_cam_seq:
-            self._seen_cam_seq = cam.seq
-            self.board.update(self.board._to_widget_rect(self.board._cam_rect()))
-
-    def _update_cam_label(self):
-        if self.board.cam.state == "on":
+            self.ui_timer.start(33)
             self.cam_status.setText("  Camera: On  ")
             self.cam_status.setStyleSheet("font-weight:bold;color:#2e7d32;padding:4px 10px;")
+            self._cam_retries = 0
         else:
-            self.cam_status.setText("  Camera: waiting…  ")
+            self.cam_status.setText("  Camera: waiting  ")
             self.cam_status.setStyleSheet("font-weight:bold;color:#c62828;padding:4px 10px;")
+            if self._cam_retries < CAM_MAX_RETRIES:
+                self._cam_retries += 1
+                QTimer.singleShot(CAM_RETRY_MS, self._start_webcam)
+            else:
+                self.cam_status.setText("  Camera: not found  ")
+                self.statusBar().showMessage(
+                    "Webcam not detected. Close other apps using it, check the USB cable, then restart."
+                )
 
     def _cycle_corner(self):
         i = (CAM_CORNERS.index(self.board.cam_corner) + 1) % len(CAM_CORNERS)
-        self.board.set_cam(corner=CAM_CORNERS[i])
+        self.board.cam_corner = CAM_CORNERS[i]
         self.corner_btn.setText(f"Corner: {CAM_CORNERS[i]}")
         self.cfg["corner"] = CAM_CORNERS[i]
         self._save_settings()
+        self.board.update()
 
     def _cycle_cam_size(self):
         i = (CAM_SIZES.index(self.board.cam_diam) + 1) % len(CAM_SIZES)
-        self.board.set_cam(diam=CAM_SIZES[i])
+        self.board.cam_diam = CAM_SIZES[i]
         self.camsize_btn.setText("Cam size: " + "SML"[i])
         self.cfg["size"] = CAM_SIZES[i]
         self._save_settings()
+        self.board.update()
 
-    # ---------------------------------------------------------- recording
-    @property
-    def recording(self):
-        return self.rec is not None
-
-    def toggle_recording(self):
-        if self.board.locked:
+    # --- PDF controls
+    def _open_pdf(self):
+        if not HAS_FITZ:
+            QMessageBox.warning(self, "PyMuPDF not installed",
+                                "Install PyMuPDF first:\n\npip install PyMuPDF")
             return
+        path, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF (*.pdf)")
+        if not path:
+            return
+        if self.board.load_pdf(path):
+            self._update_pdf_ui()
+            self.statusBar().showMessage(f"Loaded: {os.path.basename(path)}")
+        else:
+            QMessageBox.warning(self, "Cannot open PDF", "Failed to load the selected PDF.")
+
+    def _close_pdf(self):
+        self.board.close_pdf()
+        self._update_pdf_ui()
+        self.statusBar().showMessage("PDF closed.")
+
+    def _toggle_pdf_mode(self):
+        if self.board.pdf_doc is None:
+            return
+        self.board.set_pdf_mode(not self.board.pdf_mode)
+        self._update_pdf_ui()
+        self.statusBar().showMessage("PDF view" if self.board.pdf_mode else "Board view")
+
+    def _prev_page(self):
+        self.board.pdf_prev_page()
+        self._update_pdf_ui()
+
+    def _next_page(self):
+        self.board.pdf_next_page()
+        self._update_pdf_ui()
+
+    def _toggle_highlighter(self, on):
+        self.board.set_highlighter(on)
+        if on:
+            c = self.board.pen_color
+            if c.lightness() < 70 or c.lightness() > 210:
+                self.board.pen_color = QColor("#ffe14d")
+            self.eraser_btn.setChecked(False)
+            self.laser_btn.setChecked(False)
+        self.board.update()
+
+    def _update_pdf_ui(self):
+        has_pdf = self.board.pdf_doc is not None
+        self.pdf_mode_btn.setEnabled(has_pdf)
+        self.close_pdf_btn.setEnabled(has_pdf)
+        self.prev_page_btn.setEnabled(has_pdf and self.board.pdf_current_page > 0)
+        self.next_page_btn.setEnabled(
+            has_pdf and self.board.pdf_doc is not None and
+            self.board.pdf_current_page < len(self.board.pdf_doc) - 1
+        )
+        if has_pdf:
+            total = len(self.board.pdf_doc)
+            cur = self.board.pdf_current_page + 1
+            self.page_label.setText(f"  Page {cur} / {total}  ")
+        else:
+            self.page_label.setText("  No PDF  ")
+        self.pdf_mode_btn.setText("Switch to Board" if self.board.pdf_mode else "Switch to PDF")
+
+    # --- recording
+    def toggle_recording(self):
         self.stop_recording() if self.recording else self.start_recording()
 
     def start_recording(self):
-        if self.board.locked:
-            return
+        os.makedirs(OUT_DIR, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        base = os.path.join(OUT_DIR, f"lecture_{stamp}")
-        rec = Recorder(base, self.ffmpeg, self.encoder,
-                       lambda msg, hw: self.finished.emit(msg, hw))
-        try:
-            rec.start()
-        except Exception as ex:
-            self.statusBar().showMessage(f"Could not start recording: {ex}")
+        self.base = os.path.join(OUT_DIR, f"lecture_{stamp}")
+        self.raw_video = self.base + "_raw.mp4"
+        self.writer = cv2.VideoWriter(self.raw_video, cv2.VideoWriter_fourcc(*"mp4v"),
+                                      FPS, (CANVAS_W, CANVAS_H))
+        if not self.writer.isOpened():
+            self.statusBar().showMessage("Could not start the video writer.")
             return
-        self.rec = rec
-        if rec.stream is None:
-            self.statusBar().showMessage(
-                f"Audio unavailable: {rec.audio_error} Recording video only.")
+        self.audio_chunks = []
+        self.stream = None
+        if sd is not None:
+            try:
+                self.stream = sd.InputStream(samplerate=AUDIO_RATE, channels=1,
+                                             dtype="int16", callback=self._audio_cb)
+                self.stream.start()
+            except Exception:
+                self.stream = None
+                self.statusBar().showMessage("Microphone not available - recording video only.")
         else:
-            self.statusBar().showMessage(
-                f"Recording ({'Quick Sync' if rec.encoder == 'h264_qsv' else 'software'} "
-                f"encoder, mic {rec.rate} Hz).")
+            self.statusBar().showMessage("sounddevice not installed - recording video only.")
+        self.frames_written = 0
         self.paused = False
         self.paused_total = 0.0
-        self._frame_sig = None
-        self._frame_bytes = None
         self.t0 = time.perf_counter()
-        self.rec_timer.start(int(1000 / FPS))
+        self.recording = True
+        self.rec_timer.start(int(1000 / FPS / 2))
         self.clock.start(500)
         self.rec_btn.setText("Stop Recording")
         self.rec_btn.setStyleSheet(STOP_STYLE)
         self.pause_btn.setEnabled(True)
+
+    def _audio_cb(self, indata, frames, time_info, status):
+        if not self.paused:
+            self.audio_chunks.append(indata.copy())
 
     def _active_elapsed(self):
         now = time.perf_counter()
@@ -1193,30 +946,29 @@ class MainWindow(QMainWindow):
             return
         if not self.paused:
             self.paused = True
-            self.rec.paused = True
             self.pause_started = time.perf_counter()
             self.pause_btn.setText("Resume")
-            self.statusBar().showMessage("Recording paused - nothing is being captured.")
+            self.statusBar().showMessage("Recording paused.")
         else:
             self.paused_total += time.perf_counter() - self.pause_started
             self.paused = False
-            self.rec.paused = False
             self.pause_btn.setText("Pause")
             self.statusBar().showMessage("Recording resumed.")
 
     def _grab_frame(self):
-        rec = self.rec
-        if rec is None or self.paused:
+        if self.paused:
             return
-        due = int(self._active_elapsed() * FPS) - rec.frames
+        due = int(self._active_elapsed() * FPS) - self.frames_written
         if due <= 0:
             return
-        sig = (self.board.version, self.board.cam.seq if self.board.cam_on else -1)
-        if sig != self._frame_sig or self._frame_bytes is None:
-            img = self.board.render_frame()
-            self._frame_bytes = img.constBits().asstring(img.sizeInBytes())
-            self._frame_sig = sig
-        rec.push(self._frame_bytes, min(due, FPS * 2))
+        img = self.board.render_frame().convertToFormat(QImage.Format.Format_RGB888)
+        raw = img.constBits().asstring(img.sizeInBytes())
+        arr = np.frombuffer(raw, np.uint8).reshape(img.height(), img.bytesPerLine())
+        frame = cv2.cvtColor(arr[:, :img.width() * 3].reshape(img.height(), img.width(), 3),
+                             cv2.COLOR_RGB2BGR)
+        for _ in range(min(due, FPS)):
+            self.writer.write(frame)
+            self.frames_written += 1
 
     def _tick_label(self):
         s = int(self._active_elapsed())
@@ -1226,43 +978,75 @@ class MainWindow(QMainWindow):
             self.timer_label.setText(f"  {s // 60:02d}:{s % 60:02d}  ")
 
     def stop_recording(self):
-        rec, self.rec = self.rec, None
+        self.recording = False
         self.rec_timer.stop()
         self.clock.stop()
-        rec.stop()
-        self.workers.append(rec.vthread)
-        self._frame_bytes = None
+        self.writer.release()
+        wav = None
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            if self.audio_chunks:
+                wav = self.base + ".wav"
+                data = np.concatenate(self.audio_chunks)
+                with wave.open(wav, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(AUDIO_RATE)
+                    w.writeframes(data.tobytes())
         self.paused = False
         self.rec_btn.setText("Start Recording")
         self.rec_btn.setStyleSheet(REC_STYLE)
         self.pause_btn.setText("Pause")
         self.pause_btn.setEnabled(False)
         self.timer_label.setText("  00:00  ")
-        self.statusBar().showMessage("Finishing video, please wait...")
+        self.statusBar().showMessage("Saving video, please wait...")
+        threading.Thread(target=self._finalize, args=(wav,), daemon=True).start()
 
-    def _on_saved(self, msg, hw_failed):
-        if hw_failed:
-            self._on_probed("libx264")
-            self.encoder = "libx264"
+    def _finalize(self, wav):
+        final = self.base + ".mp4"
+        ffmpeg = find_ffmpeg()
+        try:
+            if ffmpeg:
+                cmd = [ffmpeg, "-y", "-i", self.raw_video]
+                if wav:
+                    cmd += ["-i", wav]
+                cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-preset", "veryfast", "-crf", "20"]
+                if wav:
+                    cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+                cmd += [final]
+                subprocess.run(cmd, check=True, capture_output=True)
+                os.remove(self.raw_video)
+                if wav:
+                    os.remove(wav)
+            else:
+                os.replace(self.raw_video, final)
+        except Exception as ex:
+            self.finished.emit(f"Saved raw files in {OUT_DIR} (conversion failed: {ex})")
+            return
+        self.finished.emit(f"Saved: {final}")
+
+    def _on_saved(self, msg):
         self.statusBar().showMessage(msg)
 
     def closeEvent(self, e):
-        self.license.stop()
         if self.recording:
             self.stop_recording()
         self.board.cam.stop()
-        self.ui_timer.stop()
-        self.cam_watch.stop()
-        self.statusBar().showMessage("Finishing video, please wait...")
-        QApplication.processEvents()
-        for t in self.workers:
-            t.join(timeout=300)
+        if self.board.pdf_doc is not None:
+            try:
+                self.board.pdf_doc.close()
+            except Exception:
+                pass
         e.accept()
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     win = MainWindow()
-    win.setWindowTitle("Physics Software - Made by NikilPranav")
     win.show()
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]) and sys.argv[1].lower().endswith(".pdf"):
+        if win.board.load_pdf(sys.argv[1]):
+            win._update_pdf_ui()
     sys.exit(app.exec())
